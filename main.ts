@@ -11,8 +11,9 @@
 // MODE B (race window, causal): a long core (cash minus a $110 reserve, bought
 // at batch 0 and held) plus a $110 satellite sleeve that exists only to meet
 // the >=20-trade guardrail at minimum cost. The sleeve is timer-driven:
-// buy when flat for >=10 bars, sell at +25 bps vs the fill price or after
-// holding >=10 bars. A sharp-dip entry signal was measured and REJECTED: the
+// buy when flat, at least 10 bars since the previous leg (the first leg may
+// fire immediately — there is no previous leg), sell at +25 bps vs the fill
+// price or after holding >=10 bars. A sharp-dip entry signal was measured and
 // expected post-dip recovery (~+11 bps / 30 min) does not survive the ~15 bps
 // round-trip cost, and timer-only legs measured cheaper on both halves of the
 // dev window. No trend/regime filter (measured negative-expectancy). No stop
@@ -114,6 +115,9 @@ function onFill(fill: any): void {
   if (fill.status !== "filled") {
     // Rejected: the state machine does not advance; the next batch retries.
     if (kind === "core") coreBought = false;
+    // A rejected satellite buy must not burn the 10-bar spacing timer:
+    // allow the retry on the next batch instead of waiting out the timer.
+    if (kind === "sat-buy") lastLegBar = barIndex - BUY_TIMER;
     return;
   }
   if (kind === "sat-buy") {
@@ -186,6 +190,10 @@ function decideRace(account: any, close: bigint): Order[] {
       max_slippage_bps: MAX_SLIPPAGE_BPS,
     }];
   }
+  // The satellite never trades alone: if the core buy was skipped (cash too
+  // low) or its fill was rejected, there is no core to top up from, so the
+  // sleeve must wait for the core instead of trading on its own.
+  if (!coreBought) return [];
   if (sat === "flat") {
     if (barIndex - lastLegBar < BUY_TIMER) return [];
     const amt = cash < SLICE ? cash : SLICE;
@@ -211,6 +219,9 @@ function decideRace(account: any, close: bigint): Order[] {
   if (sq <= 0n) { sat = "flat"; return []; }
   if (qtyValueMicro(sq, close) < minNotional && qty > sq) {
     // Top the sale up from the core so it clears the minimum notional.
+    // Deliberate: shrinking would emit a sub-min-notional sell (rejected),
+    // and skipping would strand the satellite holding forever. The core
+    // (~$890) always has room to top a ~$110 slice up to $100.
     const need = (minNotional * 10000000n + close - 1n) / close;
     if (need > sq && need <= qty) sq = need;
   }
@@ -231,6 +242,10 @@ function decideRace(account: any, close: bigint): Order[] {
 function handleBatch(msg: any): void {
   const seq = msg.seq;
   let orders: Order[] = [];
+  // 1. Fills first, on EVERY batch — even one carrying no CBBTC bar — so a
+  // fill can never leave `pending` stuck and deadlock all later orders.
+  const fills = msg.fills || [];
+  for (const f of fills) onFill(f);
   const bars = msg.bars || [];
   let bar: any = null;
   for (const b of bars) {
@@ -238,9 +253,6 @@ function handleBatch(msg: any): void {
   }
   if (bar !== null) {
     const close = BigInt(bar.c);
-    // 1. Fills first: the orders decided on the previous batch.
-    const fills = msg.fills || [];
-    for (const f of fills) onFill(f);
     // 2. Decide the mode (first batch already fixed it from hello).
     if (mode === "unknown") mode = "race";
     confirmMode(close);
